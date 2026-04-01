@@ -1,0 +1,197 @@
+#!/bin/bash
+
+MODE="$1"
+
+CONTAINER=${VPN_CONTAINER:-amnezia-awg2}
+GREEN_THRESHOLD=${GREEN_THRESHOLD:-60}
+YELLOW_THRESHOLD=${YELLOW_THRESHOLD:-300}
+
+show_help() {
+    echo "amnezia-dashboard — VPN monitoring tool"
+    echo ""
+    echo "Usage:"
+    echo "  amnezia-dashboard              - full view"
+    echo "  amnezia-dashboard clients      - only clients"
+    echo "  amnezia-dashboard usage        - only traffic"
+    echo "  amnezia-dashboard watch        - live view"
+    echo ""
+    echo "Options:"
+    echo "  -h, --help                     - show this help"
+    echo ""
+    echo "Env:"
+    echo "  VPN_CONTAINER=name             - override container (default: amnezia-awg2)"
+    echo "  GREEN_THRESHOLD=sec            - green threshold (default: 60)"
+    echo "  YELLOW_THRESHOLD=sec           - yellow threshold (default: 300)"
+}
+
+# ===== checks =====
+
+command -v docker >/dev/null 2>&1 || { echo "docker not found"; exit 1; }
+command -v jq >/dev/null 2>&1 || { echo "jq not found"; exit 1; }
+
+docker ps --format '{{.Names}}' | grep -q "$CONTAINER" || {
+    echo "Container $CONTAINER not running"
+    exit 1
+}
+
+# ===== mapping =====
+
+MAP=$(docker exec "$CONTAINER" cat /opt/amnezia/awg/clientsTable 2>/dev/null | \
+jq -r '.[] | "\(.clientId) \(.userData.clientName)"')
+
+print_clients() {
+
+lines=()
+
+while read -r line; do
+
+    if [[ "$line" == peer:* ]]; then
+        peer=$(echo "$line" | awk '{print $2}')
+        name=$(echo "$MAP" | awk -v p="$peer" '$1 == p {print $2}')
+        [ -z "$name" ] && name="unknown"
+    fi
+
+    if [[ "$line" == endpoint:* ]]; then
+        endpoint=$(echo "$line" | awk '{print $2}')
+    fi
+
+    if [[ "$line" == latest\ handshake:* ]]; then
+
+        if [[ "$line" == *never* ]]; then
+            icon="🔴"
+            display="never"
+        else
+            clean=$(echo "$line" | sed 's/,//g')
+            read -ra parts <<< "$clean"
+
+            total_sec=0
+            display=""
+
+            for ((i=2; i<${#parts[@]}; i++)); do
+                word="${parts[i]}"
+                next="${parts[i+1]}"
+
+                if [[ "$word" =~ ^[0-9]+$ ]]; then
+                    val=$word
+
+                    if [[ "$next" == second* ]]; then
+                        total_sec=$((total_sec + val))
+                        display="${display}${val}s "
+                    elif [[ "$next" == minute* ]]; then
+                        total_sec=$((total_sec + val*60))
+                        display="${display}${val}m "
+                    elif [[ "$next" == hour* ]]; then
+                        total_sec=$((total_sec + val*3600))
+                        display="${display}${val}h "
+                    fi
+                fi
+            done
+
+            display=$(echo "$display" | sed 's/ $//')
+
+            if (( total_sec < GREEN_THRESHOLD )); then icon="🟢"
+            elif (( total_sec < YELLOW_THRESHOLD )); then icon="🟡"
+            else icon="🔴"
+            fi
+        fi
+
+        lines+=("$icon|$name|$endpoint|$display")
+    fi
+
+done < <(docker exec "$CONTAINER" wg show)
+
+if [ ${#lines[@]} -eq 0 ]; then
+    echo "No active clients"
+    return
+fi
+
+# ===== widths =====
+max_name=0
+max_ep=0
+
+for l in "${lines[@]}"; do
+    IFS='|' read -r i n e t <<< "$l"
+
+    (( ${#n} > max_name )) && max_name=${#n}
+    (( ${#e} > max_ep )) && max_ep=${#e}
+done
+
+# ===== print =====
+for l in "${lines[@]}"; do
+    IFS='|' read -r i n e t <<< "$l"
+
+    printf "%s %-*s (%s)%*s [%s]\n" \
+        "$i" \
+        "$max_name" "$n" \
+        "$e" \
+        $((max_ep - ${#e})) "" \
+        "$t"
+done
+
+}
+
+print_usage() {
+
+echo "USER                      | RX        | TX        | TOTAL"
+echo "-------------------------------------------------------------"
+
+docker exec "$CONTAINER" wg show | awk -v map="$MAP" '
+
+function to_mb(val, unit) {
+    if (unit == "GiB") return val * 1024
+    if (unit == "MiB") return val
+    if (unit == "KiB") return val / 1024
+    return 0
+}
+
+BEGIN {
+    split(map, lines, "\n")
+    for (i in lines) {
+        split(lines[i], arr, " ")
+        users[arr[1]] = arr[2]
+    }
+}
+
+/peer:/ { peer = $2 }
+
+/transfer:/ {
+    rx_val = $2; rx_unit = $3
+    tx_val = $5; tx_unit = $6
+    total = to_mb(rx_val, rx_unit) + to_mb(tx_val, tx_unit)
+
+    name = users[peer]
+    if (name == "") name="unknown"
+
+    printf "%-25s | %-7s %-3s | %-7s %-3s | %8.2f MB\n",
+           name, rx_val, rx_unit, tx_val, tx_unit, total
+}
+'
+
+}
+
+case "$MODE" in
+    -h|--help|help)
+        show_help
+        ;;
+    clients)
+        print_clients
+        ;;
+    usage)
+        print_usage
+        ;;
+    watch)
+        watch -n 2 -t amnezia-dashboard clients
+        ;;
+    ""|dashboard)
+        echo "=== VPN CLIENTS ==="
+        print_clients
+        echo ""
+        echo "=== VPN USAGE ==="
+        print_usage
+        ;;
+    *)
+        echo "Unknown command: $MODE"
+        echo ""
+        show_help
+        ;;
+esac
