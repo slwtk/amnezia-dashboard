@@ -31,9 +31,9 @@
 ## 📸 Example Output
 
 ```
-🟢 vlad_phone    (178.204.106.40:61645) [3s]
-🟡 timur_phone   (188.225.48.229:1555)  [1m 1s]
-🔴 maria_phone   (178.204.106.40:50301) [3h 37m]
+🟢 client_phone    (1.2.3.4:51820) [3s]
+🟡 client_laptop   (5.6.7.8:1234)  [1m]
+🔴 client_server   (9.10.11.12:9999) [3h]
 ```
 
 ---
